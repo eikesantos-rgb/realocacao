@@ -591,3 +591,6 @@ const S = StyleSheet.create({
  * - Adicionar persistência (AsyncStorage/SQLite) e autenticação.
  * - Exportar relatórios (CSV/PDF) a partir de state.moves.
  ****************/
+cd logistica-app
+npm i @react-navigation/native @react-navigation/native-stack react-native-safe-area-context react-native-screens expo-barcode-scanner
+
