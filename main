@@ -1,0 +1,593 @@
+// App.tsx
+// Protótipo funcional (MVP) em React Native/Expo
+// Funcionalidades: importar romaneio (mock), listar rotas, bipar/retirar pacote,
+// sugerir rotas semelhantes para realocar, dashboard de resumo.
+// 
+// Como rodar:
+// 1) npm i -g expo && npx create-expo-app@latest logistica-app --template
+// 2) substitua o App.(tsx|js) gerado por este arquivo
+// 3) npm i @react-navigation/native @react-navigation/native-stack react-native-safe-area-context react-native-screens
+// 4) npm i expo-barcode-scanner
+// 5) npx expo start
+
+import React, { useEffect, useMemo, useReducer, useState } from 'react';
+import { NavigationContainer } from '@react-navigation/native';
+import { createNativeStackNavigator } from '@react-navigation/native-stack';
+import {
+  ActivityIndicator,
+  Alert,
+  Button,
+  FlatList,
+  Modal,
+  Platform,
+  Pressable,
+  SafeAreaView,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
+} from 'react-native';
+import { BarCodeScanner } from 'expo-barcode-scanner';
+
+/****************************
+ * Tipos e dados de exemplo *
+ ****************************/
+export type Package = {
+  id: string; // código que será bipado
+  cep: string; // usado para similaridade
+  address: string;
+  routeId: string; // rota atual
+  status: 'alocado' | 'retirado' | 'realocado';
+};
+
+export type Route = {
+  id: string;
+  name: string;
+  region: string; // ex.: zona norte, sul, etc
+  driver?: string;
+};
+
+export type AppState = {
+  routes: Route[];
+  packages: Package[];
+  moves: { pkgId: string; from: string; to?: string; ts: number }[]; // trilha de auditoria
+};
+
+const seedState: AppState = {
+  routes: [
+    { id: 'R1', name: 'Rota 1', region: 'ZN', driver: 'Ana' },
+    { id: 'R2', name: 'Rota 2', region: 'ZN', driver: 'Bruno' },
+    { id: 'R3', name: 'Rota 3', region: 'ZS', driver: 'Carla' },
+    { id: 'R4', name: 'Rota 4', region: 'ZO', driver: 'Diego' },
+  ],
+  packages: [
+    { id: 'ABC1234', cep: '02045-000', address: 'Rua A, 123', routeId: 'R1', status: 'alocado' },
+    { id: 'DEF5678', cep: '02111-000', address: 'Rua B, 999', routeId: 'R1', status: 'alocado' },
+    { id: 'GHI9012', cep: '04711-000', address: 'Av C, 45', routeId: 'R3', status: 'alocado' },
+    { id: 'JKL3456', cep: '06022-000', address: 'Rua D, 77', routeId: 'R4', status: 'alocado' },
+  ],
+  moves: [],
+};
+
+/************************
+ * Estado + Ações (Reducer)
+ ************************/
+
+type Action =
+  | { type: 'LOAD_ROMANEIO'; payload: AppState }
+  | { type: 'REMOVE_FROM_ROUTE'; pkgId: string }
+  | { type: 'REALLOCATE'; pkgId: string; toRouteId: string }
+  | { type: 'RESET' };
+
+function reducer(state: AppState, action: Action): AppState {
+  switch (action.type) {
+    case 'LOAD_ROMANEIO':
+      return action.payload;
+    case 'REMOVE_FROM_ROUTE': {
+      const pkg = state.packages.find(p => p.id === action.pkgId);
+      if (!pkg) return state;
+      if (pkg.status === 'retirado' || pkg.status === 'realocado') return state;
+      const packages = state.packages.map(p =>
+        p.id === pkg.id ? { ...p, status: 'retirado' } : p
+      );
+      return {
+        ...state,
+        packages,
+        moves: [
+          ...state.moves,
+          { pkgId: pkg.id, from: pkg.routeId, ts: Date.now() },
+        ],
+      };
+    }
+    case 'REALLOCATE': {
+      const pkg = state.packages.find(p => p.id === action.pkgId);
+      if (!pkg) return state;
+      const packages = state.packages.map(p =>
+        p.id === pkg.id
+          ? { ...p, status: 'realocado', routeId: action.toRouteId }
+          : p
+      );
+      return {
+        ...state,
+        packages,
+        moves: [
+          ...state.moves,
+          { pkgId: pkg.id, from: pkg.routeId, to: action.toRouteId, ts: Date.now() },
+        ],
+      };
+    }
+    case 'RESET':
+      return seedState;
+    default:
+      return state;
+  }
+}
+
+/********************
+ * Utilidades simples
+ ********************/
+function similarRoutesFor(pkg: Package, routes: Route[]): Route[] {
+  // Heurística simples: rotas com mesma região e não iguais à atual
+  // + fallback por prefixo do CEP (primeiros 2 dígitos)
+  const cepPrefix = pkg.cep.slice(0, 2);
+  const sameRegion = routes.filter(r => r.id !== pkg.routeId);
+  const regionMatches = sameRegion.filter(r => r.region === inferRegionByCep(pkg.cep));
+  const cepMatches = sameRegion.filter(r => r.id !== pkg.routeId && r.name.includes(cepPrefix));
+  const combined = [...regionMatches, ...cepMatches];
+  const seen = new Set<string>();
+  return combined.filter(r => (seen.has(r.id) ? false : (seen.add(r.id), true))).slice(0, 5);
+}
+
+function inferRegionByCep(cep: string): string {
+  // Exemplo fictício para demo
+  const first = Number(cep[0]);
+  if (first <= 2) return 'ZN';
+  if (first <= 5) return 'ZS';
+  if (first <= 7) return 'ZO';
+  return 'ZL';
+}
+
+/****************
+ * Navegação
+ ****************/
+ type RootStackParamList = {
+  Rotas: undefined;
+  Pacotes: { routeId: string };
+  Sugerir: { pkgId: string };
+  Dashboard: undefined;
+  Importar: undefined;
+};
+
+const Stack = createNativeStackNavigator<RootStackParamList>();
+
+/****************
+ * App Wrapper
+ ****************/
+export default function App() {
+  const [state, dispatch] = useReducer(reducer, seedState);
+
+  return (
+    <NavigationContainer>
+      <Stack.Navigator>
+        <Stack.Screen name="Rotas" options={{ title: 'Rotas do Dia' }}>
+          {() => <RotasScreen state={state} />}
+        </Stack.Screen>
+        <Stack.Screen name="Pacotes" options={{ title: 'Pacotes da Rota' }}>
+          {({ route, navigation }) => (
+            <PacotesScreen
+              routeId={route.params.routeId}
+              state={state}
+              onRemove={(pkgId) => dispatch({ type: 'REMOVE_FROM_ROUTE', pkgId })}
+              onSuggest={(pkgId) => navigation.navigate('Sugerir', { pkgId })}
+            />
+          )}
+        </Stack.Screen>
+        <Stack.Screen name="Sugerir" options={{ title: 'Sugestão de Rotas' }}>
+          {({ route, navigation }) => (
+            <SugestaoScreen
+              pkgId={route.params.pkgId}
+              state={state}
+              onReallocate={(pkgId, to) => {
+                dispatch({ type: 'REALLOCATE', pkgId, toRouteId: to });
+                navigation.goBack();
+              }}
+            />
+          )}
+        </Stack.Screen>
+        <Stack.Screen name="Dashboard" options={{ title: 'Dashboard' }}>
+          {() => <DashboardScreen state={state} />}
+        </Stack.Screen>
+        <Stack.Screen name="Importar" options={{ title: 'Importar Romaneio (CSV)' }}>
+          {() => <ImportScreen onLoad={(payload) => dispatch({ type: 'LOAD_ROMANEIO', payload })} />}
+        </Stack.Screen>
+      </Stack.Navigator>
+    </NavigationContainer>
+  );
+}
+
+/****************
+ * Telas
+ ****************/
+function RotasScreen({ state }: { state: AppState }) {
+  const countsByRoute = useMemo(() => {
+    const map: Record<string, number> = {};
+    state.packages.forEach(p => {
+      if (p.status === 'alocado') map[p.routeId] = (map[p.routeId] || 0) + 1;
+    });
+    return map;
+  }, [state.packages]);
+
+  return (
+    <SafeAreaView style={S.container}>
+      <View style={S.headerRow}>
+        <NavButton to="Dashboard" label="Dashboard" />
+        <NavButton to="Importar" label="Importar" />
+      </View>
+      <FlatList
+        data={state.routes}
+        keyExtractor={(r) => r.id}
+        contentContainerStyle={{ padding: 12 }}
+        renderItem={({ item }) => (
+          <RowButton
+            label={`${item.name} · ${item.driver ?? '—'} · ${countsByRoute[item.id] ?? 0} pac.`}
+            onPress={(nav) => nav.navigate('Pacotes', { routeId: item.id })}
+          />
+        )}
+      />
+    </SafeAreaView>
+  );
+}
+
+function PacotesScreen({
+  routeId,
+  state,
+  onRemove,
+  onSuggest,
+}: {
+  routeId: string;
+  state: AppState;
+  onRemove: (pkgId: string) => void;
+  onSuggest: (pkgId: string) => void;
+}) {
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const [hasPermission, setHasPermission] = useState<boolean | null>(null);
+  const [manual, setManual] = useState('');
+
+  const data = state.packages.filter(p => p.routeId === routeId);
+
+  useEffect(() => {
+    if (!scannerOpen) return;
+    (async () => {
+      const { status } = await BarCodeScanner.requestPermissionsAsync();
+      setHasPermission(status === 'granted');
+    })();
+  }, [scannerOpen]);
+
+  const handleScan = ({ data }: { data: string }) => {
+    const pkgId = data.trim();
+    const exists = state.packages.find(p => p.id === pkgId && p.routeId === routeId);
+    if (!exists) {
+      Alert.alert('Pacote não pertence a esta rota', pkgId);
+      return;
+    }
+    onRemove(pkgId);
+    setScannerOpen(false);
+    Alert.alert('Retirado com sucesso', pkgId, [
+      { text: 'Sugerir rota', onPress: () => onSuggest(pkgId) },
+      { text: 'OK' },
+    ]);
+  };
+
+  return (
+    <SafeAreaView style={S.container}>
+      <View style={{ padding: 12 }}>
+        <Text style={S.title}>Rota {routeId}</Text>
+        <View style={{ height: 12 }} />
+        <Button title="Bipar pacote" onPress={() => setScannerOpen(true)} />
+        <View style={{ height: 8 }} />
+        <TextInput
+          placeholder="Inserir código manualmente"
+          value={manual}
+          onChangeText={setManual}
+          style={S.input}
+          autoCapitalize="characters"
+        />
+        <View style={{ height: 8 }} />
+        <Button
+          title="Retirar (manual)"
+          onPress={() => {
+            const code = manual.trim().toUpperCase();
+            if (!code) return;
+            const exists = state.packages.find(p => p.id === code && p.routeId === routeId);
+            if (!exists) return Alert.alert('Pacote não pertence a esta rota', code);
+            onRemove(code);
+            setManual('');
+          }}
+        />
+      </View>
+
+      <FlatList
+        data={data}
+        keyExtractor={(p) => p.id}
+        contentContainerStyle={{ padding: 12 }}
+        renderItem={({ item }) => (
+          <Card>
+            <Text style={S.cardTitle}>{item.id} · {item.cep}</Text>
+            <Text style={S.muted}>{item.address}</Text>
+            <Text style={S.tag(item.status)}>{item.status.toUpperCase()}</Text>
+            <View style={S.rowGap}>
+              <Button title="Retirar" onPress={() => onRemove(item.id)} />
+              <Button title="Sugerir rota" onPress={() => onSuggest(item.id)} />
+            </View>
+          </Card>
+        )}
+      />
+
+      <Modal visible={scannerOpen} animationType="slide">
+        <SafeAreaView style={{ flex: 1, backgroundColor: '#000' }}>
+          <View style={{ flex: 1 }}>
+            {hasPermission === null && <ActivityIndicator style={{ marginTop: 24 }} />}
+            {hasPermission === false && (
+              <View style={{ padding: 16 }}>
+                <Text style={{ color: '#fff', marginBottom: 12 }}>Sem permissão da câmera. Conceda nas configurações.</Text>
+                <Button title="Fechar" onPress={() => setScannerOpen(false)} />
+              </View>
+            )}
+            {hasPermission && (
+              <BarCodeScanner
+                onBarCodeScanned={handleScan as any}
+                style={{ flex: 1 }}
+              />
+            )}
+          </View>
+          <View style={{ padding: 12, backgroundColor: '#111' }}>
+            <Button title="Fechar" onPress={() => setScannerOpen(false)} />
+          </View>
+        </SafeAreaView>
+      </Modal>
+    </SafeAreaView>
+  );
+}
+
+function SugestaoScreen({
+  pkgId,
+  state,
+  onReallocate,
+}: {
+  pkgId: string;
+  state: AppState;
+  onReallocate: (pkgId: string, toRouteId: string) => void;
+}) {
+  const pkg = state.packages.find(p => p.id === pkgId);
+  if (!pkg) return <SafeAreaView style={S.container}><Text>Pacote não encontrado.</Text></SafeAreaView>;
+
+  const options = similarRoutesFor(pkg, state.routes);
+
+  return (
+    <SafeAreaView style={S.container}>
+      <ScrollView contentContainerStyle={{ padding: 12 }}>
+        <Card>
+          <Text style={S.cardTitle}>Pacote {pkg.id}</Text>
+          <Text style={S.muted}>{pkg.address} · {pkg.cep}</Text>
+          <Text style={S.muted}>Atual: {pkg.routeId}</Text>
+        </Card>
+
+        <Text style={[S.title, { marginTop: 12 }]}>Rotas semelhantes</Text>
+        {options.map(r => (
+          <RowButton
+            key={r.id}
+            label={`${r.name} · Região ${r.region} · Motorista ${r.driver ?? '—'}`}
+            onPress={() => onReallocate(pkg.id, r.id)}
+          />
+        ))}
+
+        {options.length === 0 && (
+          <Text style={S.muted}>Nenhuma rota semelhante encontrada. Use o Dashboard para revisar.</Text>
+        )}
+      </ScrollView>
+    </SafeAreaView>
+  );
+}
+
+function DashboardScreen({ state }: { state: AppState }) {
+  const total = state.packages.length;
+  const retirados = state.packages.filter(p => p.status === 'retirado').length;
+  const realocados = state.packages.filter(p => p.status === 'realocado').length;
+  const alocados = state.packages.filter(p => p.status === 'alocado').length;
+  const semDestino = state.packages.filter(p => p.status === 'retirado').length; // retirado e não realocado
+
+  const byRoute = useMemo(() => {
+    const map: Record<string, { retirados: number; realocados: number; alocados: number }> = {};
+    state.routes.forEach(r => (map[r.id] = { retirados: 0, realocados: 0, alocados: 0 }));
+    state.packages.forEach(p => {
+      const m = map[p.routeId] ?? (map[p.routeId] = { retirados: 0, realocados: 0, alocados: 0 });
+      if (p.status === 'alocado') m.alocados++;
+      if (p.status === 'retirado') m.retirados++;
+      if (p.status === 'realocado') m.realocados++;
+    });
+    return map;
+  }, [state]);
+
+  return (
+    <SafeAreaView style={S.container}>
+      <ScrollView contentContainerStyle={{ padding: 12 }}>
+        <View style={S.kpiRow}>
+          <KPI label="Total" value={total} />
+          <KPI label="Retirados" value={retirados} />
+          <KPI label="Realocados" value={realocados} />
+          <KPI label="Pendentes" value={semDestino} />
+        </View>
+
+        <Card>
+          <Text style={S.cardTitle}>Resumo por rota</Text>
+          {Object.entries(byRoute).map(([routeId, v]) => (
+            <View key={routeId} style={S.rowSpace}>
+              <Text style={{ fontWeight: '600' }}>{routeId}</Text>
+              <Text style={S.muted}>A:{v.alocados} R:{v.retirados} RL:{v.realocados}</Text>
+            </View>
+          ))}
+        </Card>
+
+        <Card>
+          <Text style={S.cardTitle}>Trilha de auditoria (últimas 10)</Text>
+          {state.moves.slice(-10).reverse().map((m, idx) => (
+            <Text key={idx} style={S.muted}>
+              {new Date(m.ts).toLocaleTimeString()} · {m.pkgId} · {m.from} → {m.to ?? '—'}
+            </Text>
+          ))}
+        </Card>
+      </ScrollView>
+    </SafeAreaView>
+  );
+}
+
+function ImportScreen({ onLoad }: { onLoad: (payload: AppState) => void }) {
+  const [csv, setCsv] = useState<string>('');
+  const template = `routeId,routeName,region,driver,pkgId,cep,address\nR1,Rota 1,ZN,Ana,ABC1234,02045-000,Rua A 123\nR1,Rota 1,ZN,Ana,DEF5678,02111-000,Rua B 999\nR3,Rota 3,ZS,Carla,GHI9012,04711-000,Av C 45\nR4,Rota 4,ZO,Diego,JKL3456,06022-000,Rua D 77`;
+
+  const parse = (text: string): AppState => {
+    const lines = text.split(/\r?\n/).filter(Boolean);
+    const header = lines.shift()?.split(',') ?? [];
+    const idx = (k: string) => header.indexOf(k);
+    const routesMap = new Map<string, Route>();
+    const packages: Package[] = [];
+    for (const line of lines) {
+      const cols = line.split(',');
+      const rId = cols[idx('routeId')];
+      const rName = cols[idx('routeName')];
+      const region = cols[idx('region')];
+      const driver = cols[idx('driver')];
+      const pkgId = cols[idx('pkgId')];
+      const cep = cols[idx('cep')];
+      const address = cols[idx('address')];
+      if (!routesMap.has(rId)) routesMap.set(rId, { id: rId, name: rName, region, driver });
+      packages.push({ id: pkgId, cep, address, routeId: rId, status: 'alocado' });
+    }
+    return { routes: Array.from(routesMap.values()), packages, moves: [] };
+  };
+
+  return (
+    <SafeAreaView style={S.container}>
+      <ScrollView contentContainerStyle={{ padding: 12 }}>
+        <Text style={S.title}>Cole seu CSV abaixo</Text>
+        <Text style={S.muted}>Ou use o template e ajuste conforme seu romaneio.</Text>
+        <TextInput
+          multiline
+          style={[S.input, { height: 180 }]}
+          value={csv}
+          onChangeText={setCsv}
+          placeholder={template}
+          autoCapitalize="none"
+          autoCorrect={false}
+        />
+        <View style={{ height: 8 }} />
+        <Button
+          title="Carregar romaneio"
+          onPress={() => {
+            try {
+              const payload = parse(csv && csv.trim().length > 0 ? csv.trim() : template);
+              onLoad(payload);
+              Alert.alert('Romaneio carregado!', `${payload.packages.length} pacotes.`);
+            } catch (e: any) {
+              Alert.alert('Erro ao importar', e?.message ?? 'verifique o CSV');
+            }
+          }}
+        />
+      </ScrollView>
+    </SafeAreaView>
+  );
+}
+
+/****************
+ * Componentes UI
+ ****************/
+function NavButton({ to, label }: { to: keyof RootStackParamList; label: string }) {
+  const navigation = (global as any).ReactNavigationRef ?? null;
+  return (
+    <TouchableOpacity
+      onPress={() => navigation?.navigate(to as never)}
+      style={[S.pill, { backgroundColor: '#0A84FF' }]}>
+      <Text style={{ color: 'white', fontWeight: '600' }}>{label}</Text>
+    </TouchableOpacity>
+  );
+}
+
+function RowButton({
+  label,
+  onPress,
+}: {
+  label: string;
+  onPress: (nav: any) => void | undefined;
+}) {
+  return (
+    <NavigationContainerIndependent>
+      {(navigation: any) => (
+        <Pressable onPress={() => onPress(navigation)} style={S.rowBtn}>
+          <Text style={S.rowBtnText}>{label}</Text>
+        </Pressable>
+      )}
+    </NavigationContainerIndependent>
+  );
+}
+
+function KPI({ label, value }: { label: string; value: number | string }) {
+  return (
+    <View style={S.kpi}>
+      <Text style={S.kpiValue}>{value}</Text>
+      <Text style={S.kpiLabel}>{label}</Text>
+    </View>
+  );
+}
+
+function Card({ children }: { children: React.ReactNode }) {
+  return <View style={S.card}>{children}</View>;
+}
+
+function NavigationContainerIndependent({ children }: { children: (nav: any) => React.ReactNode }) {
+  // Pequeno helper para RowButton ter acesso a navigation sem prop drilling
+  // Usa a navigation mais próxima via contexto da raiz
+  // @ts-ignore
+  const nav = require('@react-navigation/native').useNavigation();
+  return <>{children(nav)}</>;
+}
+
+/****************
+ * Estilos
+ ****************/
+const S = StyleSheet.create({
+  container: { flex: 1, backgroundColor: '#F7F7F7' },
+  headerRow: { flexDirection: 'row', justifyContent: 'flex-end', gap: 8, padding: 12 },
+  rowBtn: { backgroundColor: 'white', padding: 16, borderRadius: 12, marginBottom: 10, shadowColor: '#000', shadowOpacity: 0.06, shadowRadius: 8, elevation: 2 },
+  rowBtnText: { fontSize: 16, fontWeight: '600' },
+  title: { fontSize: 20, fontWeight: '700' },
+  input: { backgroundColor: 'white', padding: 12, borderRadius: 10 },
+  card: { backgroundColor: 'white', padding: 12, borderRadius: 12, marginBottom: 10 },
+  cardTitle: { fontWeight: '700', marginBottom: 4 },
+  muted: { color: '#6b7280' },
+  tag: (status: Package['status']) => ({
+    alignSelf: 'flex-start',
+    backgroundColor: status === 'alocado' ? '#e5e7eb' : status === 'retirado' ? '#fde68a' : '#bbf7d0',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 999,
+    marginVertical: 6,
+    fontSize: 12,
+    overflow: 'hidden',
+  }) as any,
+  rowGap: { flexDirection: 'row', gap: 8, marginTop: 6 },
+  kpiRow: { flexDirection: 'row', gap: 8, marginBottom: 12, flexWrap: 'wrap' },
+  kpi: { backgroundColor: 'white', borderRadius: 12, padding: 12, minWidth: 90, alignItems: 'center' },
+  kpiValue: { fontSize: 22, fontWeight: '800' },
+  kpiLabel: { color: '#6b7280' },
+  rowSpace: { flexDirection: 'row', justifyContent: 'space-between', paddingVertical: 6 },
+});
+
+/****************
+ * Observações finais e próximos passos
+ * - Conectar ImportScreen a um upload/endpoint do seu TMS/ERP.
+ * - Substituir similarRoutesFor por algoritmo melhor (CEP, geohash, carga do motorista, janela de entrega).
+ * - Adicionar persistência (AsyncStorage/SQLite) e autenticação.
+ * - Exportar relatórios (CSV/PDF) a partir de state.moves.
+ ****************/
